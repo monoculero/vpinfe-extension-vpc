@@ -1,74 +1,69 @@
 from __future__ import annotations
 
 from typing import Any
-import requests
 
-DEFAULT_COMPETITIONS_URL = "https://virtualpinballchat.com/competitions"
-DEFAULT_TOURNAMENTS_URL = "https://virtualpinballchat.com/tournaments"
+from .client import DEFAULT_COMPETITIONS_URL, DEFAULT_TOURNAMENTS_URL, VPCClient, extract_game_identifiers
+
+EXT_KEY = "vpc"
+
+KEY_DISCORD_USER_ID = "discord_user_id"
+KEY_DISCORD_USERNAME = "discord_username"
+KEY_COMPETITIONS_URL = "competitions_url"
+KEY_TOURNAMENTS_URL = "tournaments_url"
 
 
-class VPCClient:
-    """Consulta competiciones/torneos activos de VPC y localiza la posición del jugador."""
+def register(ctx: Any) -> None:
+    """Punto de entrada estándar de extensiones en VPinFE."""
+    ctx.ui.settings([
+        {"key": KEY_DISCORD_USER_ID, "type": "string", "default": ""},
+        {"key": KEY_DISCORD_USERNAME, "type": "string", "default": ""},
+        {"key": KEY_COMPETITIONS_URL, "type": "string", "default": DEFAULT_COMPETITIONS_URL},
+        {"key": KEY_TOURNAMENTS_URL, "type": "string", "default": DEFAULT_TOURNAMENTS_URL},
+    ])
 
-    def __init__(
-        self,
-        discord_user_id: str = "",
-        discord_username: str = "",
-        competitions_url: str = DEFAULT_COMPETITIONS_URL,
-        tournaments_url: str = DEFAULT_TOURNAMENTS_URL,
-        timeout: int = 15,
-    ) -> None:
-        self.discord_user_id = str(discord_user_id or "").strip()
-        self.discord_username = str(discord_username or "").strip().lstrip("@").lower()
-        self.competitions_url = str(competitions_url or DEFAULT_COMPETITIONS_URL).strip()
-        self.tournaments_url = str(tournaments_url or DEFAULT_TOURNAMENTS_URL).strip()
-        self.timeout = timeout
-        self.session = requests.Session()
-        self.session.headers.update({
-            "User-Agent": "VPinFE-VPC-Extension/0.1.0"
-        })
+    active_by_vps: dict[str, dict[str, Any]] = {}
+    active_by_rom: dict[str, dict[str, Any]] = {}
 
-    def fetch_raw_pages(self) -> dict[str, str]:
-        """Descarga el contenido HTML/JSON inicial de competiciones y torneos."""
-        result: dict[str, str] = {}
-        for key, url in (("competitions", self.competitions_url), ("tournaments", self.tournaments_url)):
-            if not url:
-                continue
-            response = self.session.get(url, timeout=self.timeout)
-            response.raise_for_status()
-            result[key] = response.text
-        return result
+    def build_client() -> VPCClient:
+        return VPCClient(
+            discord_user_id=str(ctx.config.get(KEY_DISCORD_USER_ID) or ""),
+            discord_username=str(ctx.config.get(KEY_DISCORD_USERNAME) or ""),
+            competitions_url=str(ctx.config.get(KEY_COMPETITIONS_URL) or DEFAULT_COMPETITIONS_URL),
+            tournaments_url=str(ctx.config.get(KEY_TOURNAMENTS_URL) or DEFAULT_TOURNAMENTS_URL),
+        )
 
-    def find_user_entry(self, leaderboard: list[dict[str, Any]]) -> dict[str, Any] | None:
-        """Devuelve la entrada del usuario en un ranking (posición, puntuación y nombre)."""
-        for index, row in enumerate(leaderboard, start=1):
-            row_id = str(row.get("user_id") or row.get("discord_id") or row.get("userId") or "").strip()
-            row_user = str(row.get("username") or row.get("user") or "").strip().lstrip("@").lower()
-
-            matched_by_id = bool(self.discord_user_id and row_id and row_id == self.discord_user_id)
-            matched_by_user = bool(self.discord_username and row_user and row_user == self.discord_username)
-
-            if matched_by_id or matched_by_user:
-                return {
-                    "rank": row.get("rank", index),
-                    "score": row.get("score"),
-                    "username": row.get("username") or row.get("user") or "",
-                }
+    def vpc_info_for(game: Any) -> dict[str, Any] | None:
+        """Aporta a cada mesa de VPinFE si está activa esta semana en VPC y tu posición."""
+        vps_id, rom = extract_game_identifiers(game)
+        if vps_id and vps_id in active_by_vps:
+            return active_by_vps[vps_id]
+        if rom and rom in active_by_rom:
+            return active_by_rom[rom]
         return None
 
+    ctx.entries.contribute(EXT_KEY, vpc_info_for)
 
-def extract_game_identifiers(game: Any) -> tuple[str, str]:
-    """Extrae (vps_id, rom) de forma tolerante desde un objeto o diccionario de mesa de VPinFE."""
-    if isinstance(game, dict):
-        vps_id = game.get("vps_id") or game.get("VPSId") or game.get("vpsId") or ""
-        rom = game.get("rom") or game.get("Rom") or ""
-        return str(vps_id).strip(), str(rom).strip().lower()
+    def refresh_events() -> None:
+        """Consulta VPC y actualiza los mapas de mesas activas."""
+        client = build_client()
+        try:
+            pages = client.fetch_raw_pages()
+            ctx.logger.info("VPC consultado (%d fuentes obtenidas)", len(pages))
+            # Aquí conectaremos el parser exacto de mesas activas y rankings en el siguiente paso
+            ctx.entries.stale(EXT_KEY)
+        except Exception as exc:
+            ctx.logger.warning("No se pudieron actualizar las competiciones de VPC: %s", exc)
 
-    vps_id = (
-        getattr(game, "vps_id", None)
-        or getattr(game, "VPSId", None)
-        or getattr(game, "vpsId", None)
-        or ""
-    )
-    rom = getattr(game, "rom", None) or getattr(game, "Rom", None) or ""
-    return str(vps_id).strip(), str(rom).strip().lower()
+    # Si VPinFE expone ctx.ui.list de forma compatible, lo registramos sin bloquear el arranque
+    if hasattr(ctx.ui, "list"):
+        try:
+            ctx.ui.list(
+                "vpc_events",
+                lambda: [],
+                title="Virtual Pinball Chat",
+                area="community",
+            )
+        except TypeError as exc:
+            ctx.logger.debug("ctx.ui.list no aceptó esta firma inicial: %s", exc)
+
+    refresh_events()
