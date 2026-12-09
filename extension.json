@@ -5,7 +5,6 @@
   "author": "monoculero",
   "home": "https://github.com/monoculero/vpinfe-extension-vpc",
   "source": "https://github.com/monoculero/vpinfe-extension-vpc",
-  "picture": "logo.png",
   "requires_platform": 1,
   "scopes": [
     "games:read",
