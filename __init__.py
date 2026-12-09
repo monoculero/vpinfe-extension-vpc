@@ -1,87 +1,74 @@
-import json
-import logging
-from pathlib import Path
+from __future__ import annotations
+
 from typing import Any
 import requests
 
-logger = logging.getLogger("vpinfe.extension.vpc")
+DEFAULT_COMPETITIONS_URL = "https://virtualpinballchat.com/competitions"
+DEFAULT_TOURNAMENTS_URL = "https://virtualpinballchat.com/tournaments"
 
 
 class VPCClient:
-    """Cliente de lectura para competiciones, torneos y rankings de VPC."""
+    """Consulta competiciones/torneos activos de VPC y localiza la posición del jugador."""
 
-    def __init__(self, discord_user_id: str = "", discord_username: str = "", timeout: int = 15):
-        self.discord_user_id = str(discord_user_id).strip()
-        self.discord_username = str(discord_username).strip().lstrip("@").lower()
+    def __init__(
+        self,
+        discord_user_id: str = "",
+        discord_username: str = "",
+        competitions_url: str = DEFAULT_COMPETITIONS_URL,
+        tournaments_url: str = DEFAULT_TOURNAMENTS_URL,
+        timeout: int = 15,
+    ) -> None:
+        self.discord_user_id = str(discord_user_id or "").strip()
+        self.discord_username = str(discord_username or "").strip().lstrip("@").lower()
+        self.competitions_url = str(competitions_url or DEFAULT_COMPETITIONS_URL).strip()
+        self.tournaments_url = str(tournaments_url or DEFAULT_TOURNAMENTS_URL).strip()
         self.timeout = timeout
         self.session = requests.Session()
         self.session.headers.update({
             "User-Agent": "VPinFE-VPC-Extension/0.1.0"
         })
 
-    def fetch_active_events(self) -> dict[str, Any]:
-        """
-        Obtiene competiciones semanales y torneos activos de VPC.
-        Pendiente de conectar al endpoint/fuente exacta verificada de VPC.
-        """
-        # Aquí conectaremos el endpoint JSON o fuente de datos verificada de VPC
-        return {
-            "competitions": [],
-            "tournaments": [],
-        }
+    def fetch_raw_pages(self) -> dict[str, str]:
+        """Descarga el contenido HTML/JSON inicial de competiciones y torneos."""
+        result: dict[str, str] = {}
+        for key, url in (("competitions", self.competitions_url), ("tournaments", self.tournaments_url)):
+            if not url:
+                continue
+            response = self.session.get(url, timeout=self.timeout)
+            response.raise_for_status()
+            result[key] = response.text
+        return result
 
-    def match_local_tables(self, events: dict[str, Any], local_tables: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """
-        Cruza las mesas activas de VPC con tu librería local de VPinFE
-        usando VPSId o Rom del metadata (.info) de cada mesa.
-        """
-        by_vps = {
-            str(t.get("VPSId")).strip(): t
-            for t in local_tables
-            if t.get("VPSId")
-        }
-        by_rom = {
-            str(t.get("Rom")).strip().lower(): t
-            for t in local_tables
-            if t.get("Rom")
-        }
+    def find_user_entry(self, leaderboard: list[dict[str, Any]]) -> dict[str, Any] | None:
+        """Devuelve la entrada del usuario en un ranking (posición, puntuación y nombre)."""
+        for index, row in enumerate(leaderboard, start=1):
+            row_id = str(row.get("user_id") or row.get("discord_id") or row.get("userId") or "").strip()
+            row_user = str(row.get("username") or row.get("user") or "").strip().lstrip("@").lower()
 
-        matched = []
-        for event in events.get("competitions", []) + events.get("tournaments", []):
-            for table in event.get("tables", []):
-                vps_id = str(table.get("vpsId") or "").strip()
-                rom = str(table.get("rom") or "").strip().lower()
-                local_match = by_vps.get(vps_id) or by_rom.get(rom)
-                matched.append({
-                    "event_name": event.get("name"),
-                    "event_type": event.get("type"),
-                    "cutoff": event.get("cutoff"),
-                    "table_name": table.get("name"),
-                    "vps_id": vps_id,
-                    "rom": rom,
-                    "installed": local_match is not None,
-                    "local_path": local_match.get("path") if local_match else None,
-                    "leaderboard": table.get("leaderboard", []),
-                })
-        return matched
+            matched_by_id = bool(self.discord_user_id and row_id and row_id == self.discord_user_id)
+            matched_by_user = bool(self.discord_username and row_user and row_user == self.discord_username)
 
-    def find_user_rank(self, leaderboard: list[dict[str, Any]]) -> dict[str, Any] | None:
-        """Localiza tu posición y puntuación dentro de un ranking."""
-        for index, entry in enumerate(leaderboard, start=1):
-            entry_id = str(entry.get("userId") or entry.get("discordId") or "").strip()
-            entry_user = str(entry.get("username") or entry.get("user") or "").strip().lstrip("@").lower()
-            if (self.discord_user_id and entry_id == self.discord_user_id) or (
-                self.discord_username and entry_user == self.discord_username
-            ):
+            if matched_by_id or matched_by_user:
                 return {
-                    "rank": entry.get("rank", index),
-                    "score": entry.get("score"),
-                    "username": entry.get("username") or entry.get("user"),
+                    "rank": row.get("rank", index),
+                    "score": row.get("score"),
+                    "username": row.get("username") or row.get("user") or "",
                 }
         return None
 
 
-def initialize(context: Any = None) -> VPCClient:
-    """Punto de entrada inicial para la extensión."""
-    logger.info("Inicializando extensión Virtual Pinball Chat para VPinFE")
-    return VPCClient()
+def extract_game_identifiers(game: Any) -> tuple[str, str]:
+    """Extrae (vps_id, rom) de forma tolerante desde un objeto o diccionario de mesa de VPinFE."""
+    if isinstance(game, dict):
+        vps_id = game.get("vps_id") or game.get("VPSId") or game.get("vpsId") or ""
+        rom = game.get("rom") or game.get("Rom") or ""
+        return str(vps_id).strip(), str(rom).strip().lower()
+
+    vps_id = (
+        getattr(game, "vps_id", None)
+        or getattr(game, "VPSId", None)
+        or getattr(game, "vpsId", None)
+        or ""
+    )
+    rom = getattr(game, "rom", None) or getattr(game, "Rom", None) or ""
+    return str(vps_id).strip(), str(rom).strip().lower()
